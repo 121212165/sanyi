@@ -10,13 +10,15 @@ export interface BoardProps {
   ownership?: number[][];
   lastMove?: string | null;
   onPlay?: (vertex: string) => void;
+  onMarkDead?: (vertex: string) => void;
+  deadStones?: string[];
   disabled?: boolean;
   showCoords?: boolean;
 }
 
 const PAD = 28;
 
-export function GoBoard({ pos, suggestion, ownership, lastMove, onPlay, disabled, showCoords = true }: BoardProps) {
+export function GoBoard({ pos, suggestion, ownership, lastMove, onPlay, onMarkDead, deadStones = [], disabled, showCoords = true }: BoardProps) {
   const size = pos.size;
   const cell = 32;
   const dim = PAD * 2 + cell * (size - 1);
@@ -70,9 +72,21 @@ export function GoBoard({ pos, suggestion, ownership, lastMove, onPlay, disabled
           const cx = px(x);
           const cy = py(y);
           return (
-            <g key={`${x}-${y}`}>
+            <g
+              key={`${x}-${y}`}
+              onClick={onMarkDead ? () => onMarkDead(`${LETTERS[x]}${size - y}`) : undefined}
+              role={onMarkDead ? 'button' : undefined}
+              tabIndex={onMarkDead ? 0 : undefined}
+              style={onMarkDead ? { cursor: 'pointer' } : undefined}
+              onKeyDown={onMarkDead ? (event) => {
+                if (event.key === 'Enter' || event.key === ' ') onMarkDead(`${LETTERS[x]}${size - y}`);
+              } : undefined}
+            >
               <circle cx={cx} cy={cy} r={cell / 2 - 1.5} fill={v === 1 ? '#111' : '#fafafa'} stroke={v === 1 ? '#000' : '#7a6338'} strokeWidth={1} />
               <circle cx={cx - 4} cy={cy - 5} r={cell / 6} fill={v === 1 ? '#3a3a3a' : '#e2e2e2'} opacity={0.7} />
+              {deadStones.includes(`${LETTERS[x]}${size - y}`) && (
+                <circle cx={cx} cy={cy} r={cell / 2 - 3} fill="none" stroke="#c22" strokeWidth={3} strokeDasharray="4 3" />
+              )}
             </g>
           );
         }),

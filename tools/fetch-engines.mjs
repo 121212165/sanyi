@@ -54,9 +54,9 @@ function sha256(path) {
 }
 
 function verify(path, expected, label) {
+  if (!/^[a-f0-9]{64}$/i.test(expected ?? '')) throw new Error(`${label} has no valid pinned SHA-256; refusing to install an unverified executable`);
   const got = sha256(path);
-  if (expected && expected !== got) throw new Error(`${label} sha256 mismatch\n    expected ${expected}\n    got      ${got}`);
-  if (!expected) console.log(`  UNPINNED ${label} sha256=${got}  — write it into engines.lock.json`);
+  if (expected.toLowerCase() !== got) throw new Error(`${label} sha256 mismatch\n    expected ${expected}\n    got      ${got}`);
   return got;
 }
 

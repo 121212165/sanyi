@@ -66,7 +66,8 @@ export function isBlind(state: ClockState, tc: TimeControl): boolean {
  * `now` must come from the bridge clock, never from the browser, or tab throttling steals time.
  */
 export function playedMove(state: ClockState, tc: TimeControl, now: number): ClockState {
-  if (state.finished || tc.kind === 'untimed') {
+  if (state.finished) return state;
+  if (tc.kind === 'untimed') {
     return { ...state, toMove: other(state.toMove), anchorAt: now };
   }
   // The bridge is authoritative, so time can never run backwards here.
@@ -76,8 +77,10 @@ export function playedMove(state: ClockState, tc: TimeControl, now: number): Clo
 
   if (tc.kind === 'blitz') {
     const grace = Math.min(spent, tc.delayMs);
-    s.main[me] = s.main[me] - (spent - grace) + tc.incMs;
-    if (s.main[me] <= 0) return finish(s, other(me), 'timeout', now);
+    const charged = spent - grace;
+    // Fischer increment is granted only after the move is made before flag fall.
+    if (charged >= s.main[me]) return finish(s, other(me), 'timeout', now);
+    s.main[me] = s.main[me] - charged + tc.incMs;
   } else {
     let owed = spent;
     const fromMain = Math.min(s.main[me], owed);

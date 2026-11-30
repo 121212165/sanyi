@@ -20,6 +20,13 @@ describe('blitz clock', () => {
     expect(s.finished).toEqual({ winner: 'white', reason: 'timeout' });
   });
 
+  it('does not let a Fischer increment resurrect a player who already flagged', () => {
+    const oneSecond: TimeControl = { kind: 'blitz', baseMs: 1_000, incMs: 2_000, delayMs: 0 };
+    const state = playedMove(initialClock(oneSecond, 'black', 0), oneSecond, 1_500);
+    expect(state.finished).toEqual({ winner: 'white', reason: 'timeout' });
+    expect(playedMove(state, oneSecond, 2_000)).toBe(state);
+  });
+
   it('does not charge time inside the delay window, per move', () => {
     let s = initialClock(delayed, 'black', 0);
     s = playedMove(s, delayed, 2_000); // black's 2s sits entirely inside its 3s delay

@@ -30,7 +30,14 @@ export const goAdapter: GameAdapter<GoPosition, string> = {
     };
     return toSgf(
       history.map((m, i) => ({ color: colorAt(i), vertex: m })),
-      { size: p.size, komi: p.komi, result: p.result ? formatResult(p.result) : undefined },
+      {
+        size: p.size,
+        komi: p.komi,
+        handicap: p.firstMover === 'white' && p.setup.black.length >= 2 ? p.setup.black.length : undefined,
+        result: p.result ? formatResult(p.result) : undefined,
+        setup: p.setup,
+        firstPlayer: p.firstMover === 'black' ? 'B' : 'W',
+      },
     );
   },
 };

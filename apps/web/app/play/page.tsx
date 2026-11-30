@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import {
   BLITZ_PRESETS,
+  chain,
   GameTree,
   formatRemaining,
   goAdapter,
@@ -12,6 +13,8 @@ import {
   startPosition,
   terminal,
   tryMove,
+  vertexToXY,
+  xyToVertex,
   type AnalysisPacket,
   type ClockState,
   type GoPosition,
@@ -53,6 +56,7 @@ export default function Play() {
   const [phase, setPhase] = useState<Phase>('connecting');
   const [caps, setCaps] = useState<Capabilities | null>(null);
   const [clock, setClock] = useState<ClockState | null>(null);
+  const [deadStones, setDeadStones] = useState<string[]>([]);
   const [now, setNow] = useState(Date.now());
   const [packets, setPackets] = useState<Record<string, AnalysisPacket>>({});
   const [engineThinking, setEngineThinking] = useState('');
@@ -67,6 +71,8 @@ export default function Play() {
   const [recordQuality, setRecordQuality] = useState(true);
   const adoptRef = useRef(false);
   const aliveRef = useRef(true);
+  const commitInFlightRef = useRef(false);
+  const commitRef = useRef<(atNode: string, vertex: string, by: 'user' | 'engine') => Promise<void>>(async () => {});
   /** The bridge names the game (it never overwrites an existing record), so the page follows its id. */
   const gameIdRef = useRef<string>(GAME_ID);
   /** Lets the mount effect start the first game without a dependency cycle. */
@@ -144,16 +150,17 @@ export default function Play() {
           }
           adoptRef.current = false;
           setEngineThinking('');
-          commit(atNode, chosen, 'engine');
+          await commitRef.current(atNode, chosen, 'engine');
         } else {
           const r = await bridge.best(moves, { kind: 'visits', n: blitzVisits });
           store(atNode, r.packet);
           setEngineThinking('');
-          commit(atNode, r.best, 'engine');
+          await commitRef.current(atNode, r.best, 'engine');
         }
       } catch (e) {
         setNotice(`引擎失败：${(e as Error).message}`);
-        setPhase('user');
+        setEngineThinking('');
+        setPhase('engine');
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -174,27 +181,57 @@ export default function Play() {
   );
 
   const commit = useCallback(
-    (atNode: string, vertex: string, by: 'user' | 'engine') => {
+    async (atNode: string, vertex: string, by: 'user' | 'engine') => {
+      if (commitInFlightRef.current) return;
+      commitInFlightRef.current = true;
       const t = treeRef.current;
-      const node = t.append(atNode, vertex, { rawMove: vertex });
-      setCur(node.id);
-      setView(node.id);
-      force();
-      void bridge
-        .recordMove({ gameId: gameIdRef.current, moves: node.position.moves, by, forceEval: recordQuality })
-        .catch(() => {});
-      if (tc.kind !== 'untimed') {
-        bridge.clockMove(gameIdRef.current).then((r) => setClock(r.clock)).catch(() => {});
-      }
-      const term = terminal(node.position);
-      if (term?.over) {
-        finish(node.position);
-        return;
-      }
-      if (node.position.toMove !== userColor) void runEngine(node.id);
-      else {
-        setPhase('user');
-        if (mode === 'learn' || recordQuality) analyze(node.id);
+      try {
+        const current = t.node(atNode).position;
+        const legal = tryMove(current, vertex);
+        if (!legal.ok) {
+          setNotice(`非法着法：${legal.reason}`);
+          return;
+        }
+        if (tc.kind !== 'untimed') {
+          let result: Awaited<ReturnType<typeof bridge.clockMove>>;
+          try {
+            result = await bridge.clockMove(gameIdRef.current, legal.position!.moves);
+          } catch (e) {
+            setNotice(`棋钟连接失败：${(e as Error).message}`);
+            setPhase('user');
+            return;
+          }
+          setClock(result.clock);
+          if (result.clock.finished?.reason === 'timeout') {
+            const winner = result.clock.finished.winner;
+            const text = winner === 'black' ? 'B+T' : 'W+T';
+            setPhase('over');
+            setNotice(`超时，${winner === 'black' ? '黑' : '白'}胜`);
+            void bridge.recordEnd(gameIdRef.current, text, 'timeout').catch(() => {});
+            return;
+          }
+        }
+        const node = t.append(atNode, vertex, { rawMove: vertex });
+        setCur(node.id);
+        setView(node.id);
+        force();
+        await bridge.recordMove({ gameId: gameIdRef.current, moves: node.position.moves, by, forceEval: recordQuality });
+        const term = terminal(node.position);
+        if (term?.over) {
+          finish(node.position);
+          return;
+        }
+        if (node.position.toMove !== userColor) void runEngine(node.id);
+        else {
+          setPhase('user');
+          if (mode === 'learn' || recordQuality) analyze(node.id);
+        }
+      } catch (e) {
+        setPhase('over');
+        setNotice(`保存棋谱失败，对局已停止：${(e as Error).message}`);
+        void bridge.recordEnd(gameIdRef.current, '?', 'record-error').catch(() => {});
+      } finally {
+        commitInFlightRef.current = false;
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -202,15 +239,32 @@ export default function Play() {
   );
 
   const finish = useCallback(
-    (p: GoPosition) => {
-      const s = scoreArea(p);
+    (_p: GoPosition) => {
+      setDeadStones([]);
       setPhase('scoring');
-      const text = `${s.winner === 'black' ? '黑胜' : s.winner === 'white' ? '白胜' : '和'} ${Math.abs(s.margin).toFixed(1)} 目`;
-      setNotice(`终局（未标记死子）：黑 ${s.black} ／ 白 ${s.white} + 贴目 ${s.komi} → ${text}`);
-      void bridge.recordEnd(gameIdRef.current, text, 'two-passes').catch(() => {});
+      setNotice('双方连续虚着：点击棋盘上的死子棋块进行标记，再确认计分。');
     },
     [],
   );
+  commitRef.current = commit;
+
+  const toggleDeadGroup = useCallback((vertex: string) => {
+    const position = treeRef.current.node(cur).position;
+    const xy = vertexToXY(vertex, position.size);
+    if (!xy || position.cells[xy[1]]?.[xy[0]] === 0) return;
+    const group = chain(position.cells, xy[0], xy[1]).stones.map(([x, y]) => xyToVertex(x, y, position.size));
+    setDeadStones((current) => group.every((stone) => current.includes(stone))
+      ? current.filter((stone) => !group.includes(stone))
+      : [...new Set([...current, ...group])]);
+  }, [cur]);
+
+  const confirmScore = useCallback(() => {
+    const s = scoreArea(treeRef.current.node(cur).position, deadStones);
+    const text = `${s.winner === 'black' ? '黑胜' : s.winner === 'white' ? '白胜' : '和'} ${Math.abs(s.margin).toFixed(1)} 目`;
+    setPhase('over');
+    setNotice(`计分确认：黑 ${s.black} ／ 白 ${s.white} + 贴目 ${s.komi} → ${text}`);
+    void bridge.recordEnd(gameIdRef.current, text, 'two-passes').catch(() => {});
+  }, [cur, deadStones]);
 
   /** Review rows are keyed by ply along the recorded main line. */
   const jumpTo = useCallback((ply: number) => {
@@ -230,21 +284,23 @@ export default function Play() {
         return;
       }
       setNotice('');
-      commit(cur, vertex, 'user');
+      void commit(cur, vertex, 'user').catch((e) => setNotice(`落子失败：${(e as Error).message}`));
     },
     [commit, cur, isUserTurn, phase],
   );
 
   const newGame = useCallback(async () => {
+    void bridge.recordEnd(gameIdRef.current, '?', 'abandoned').catch(() => {});
     adoptRef.current = false;
     setPackets({});
+    setDeadStones([]);
     setNotice('');
     treeRef.current = new GameTree(goAdapter);
     const root = treeRef.current.rootId;
     setCur(root);
     setView(root);
     force();
-    setPhase('user');
+    setPhase('connecting');
     const started = await bridge
       .recordStart({ gameId: GAME_ID, mode, tc, userColor })
       .catch(() => ({ gameId: GAME_ID }));
@@ -255,6 +311,7 @@ export default function Play() {
     } else {
       setClock(null);
     }
+    setPhase('user');
     if (userColor !== 'black') void runEngine(root);
   }, [mode, runEngine, tc, userColor]);
 
@@ -299,6 +356,7 @@ export default function Play() {
   }, [caps, cur, mode, reviewVisits, userColor]);
 
   const resign = () => {
+    if (phase === 'scoring' || phase === 'over') return;
     setPhase('over');
     const text = `${userColor === 'black' ? 'W' : 'B'}+R`;
     setNotice(`你认输，${userColor === 'black' ? '白' : '黑'}胜（引擎）`);
@@ -336,13 +394,15 @@ export default function Play() {
           完整记录每手质量
         </label>
         <button onClick={newGame}>新对局</button>
-        <button onClick={resign} disabled={phase === 'over'}>认输</button>
+        <button onClick={resign} disabled={phase === 'over' || phase === 'scoring'}>认输</button>
+        {phase === 'scoring' && <button onClick={confirmScore}>确认计分</button>}
         <button onClick={() => play('PASS')} disabled={!isUserTurn || phase !== 'user'}>虚着</button>
         {tc.kind === 'untimed' && phase === 'engine' && (
           <button className="adopt" onClick={() => (adoptRef.current = true)}>
             采纳当前着法
           </button>
         )}
+        {phase === 'engine' && !engineThinking && <button onClick={() => void runEngine(cur)}>重试引擎</button>}
       </header>
 
       {mode === 'learn' && (
@@ -354,6 +414,8 @@ export default function Play() {
           pos={pos}
           onPlay={play}
           disabled={phase !== 'user' || !isUserTurn}
+          onMarkDead={phase === 'scoring' ? toggleDeadGroup : undefined}
+          deadStones={deadStones}
           lastMove={tree.node(view).rawMove}
           suggestion={mode === 'learn' ? packet?.candidates[0]?.move : undefined}
           ownership={mode === 'learn' ? packet?.score?.ownershipGrid : undefined}
@@ -374,7 +436,7 @@ export default function Play() {
             <button onClick={() => setView(path[Math.min(path.length - 1, viewIdx + 1)] ?? cur)}>→</button>
             <button onClick={() => setView(cur)}>末</button>
           </div>
-          {pos.moves.length >= 2 && pos.passes >= 2 && <p className="muted">双方连续虚着，进入数子。</p>}
+          {phase === 'scoring' && <p className="muted">点击死子棋块标记（红圈），然后确认计分。</p>}
         </aside>
 
         <aside className="panel">

@@ -104,13 +104,15 @@ export function groupsWithoutLiberties(pos: GoPosition): string[][] {
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       if (pos.cells[y][x] === 0 || seen[y][x]) continue;
-      const { stones } = chain(pos.cells, x, y);
+      const { stones, liberties } = chain(pos.cells, x, y);
       for (const [sx, sy] of stones) seen[sy][sx] = true;
+      if (liberties === 0) out.push(stones.map(([sx, sy]) => xyToVertex(sx, sy, size)));
     }
   }
   return out;
 }
 
 export function positionKey(pos: GoPosition): string {
-  return `go:${pos.size}:${hash(pos.cells)}:${pos.toMove}`;
+  const setup = `${pos.setup.black.join(',')}/${pos.setup.white.join(',')}`;
+  return `go:${pos.size}:${pos.komi}:${hash(pos.cells)}:${pos.toMove}:${pos.firstMover}:${setup}:${pos.moves.join(',')}:${pos.history.join(';')}`;
 }

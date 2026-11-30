@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { GameTree } from '../src/tree.ts';
 import { goAdapter } from '../src/go/adapter.ts';
-import { applySgfToTree, fromSgf, parseSgf, sgfToVertex, stringifySgf, toSgf, vertexToSgf } from '../src/go/sgf.ts';
+import { applySgfToTree, fromSgf, goPositionFromSgf, parseSgf, sgfToVertex, stringifySgf, toSgf, vertexToSgf } from '../src/go/sgf.ts';
 
 const L = 'ABCDEFGHJKLMNOPQRSTUVWXYZ';
 
@@ -18,14 +18,14 @@ describe('coordinate conversion', () => {
   it('maps pass to the empty value on 19 and to tt on larger boards', () => {
     expect(vertexToSgf('PASS', 19)).toBe('');
     expect(sgfToVertex('', 19)).toBeNull();
-    expect(vertexToSgf('PASS', 25)).toBe('tt');
+    expect(vertexToSgf('PASS', 25)).toBe('');
   });
 
   it('rejects out-of-range codes instead of guessing', () => {
     expect(sgfToVertex('tt', 19)).toBeNull(); // tt is pass only where 19x19 cannot express it
     expect(sgfToVertex('a{', 19)).toBeNull();
-    expect(vertexToSgf('Z1', 19)).toBe('');
-    expect(vertexToSgf('A20', 19)).toBe('');
+    expect(() => vertexToSgf('Z1', 19)).toThrow(/invalid GTP coordinate/);
+    expect(() => vertexToSgf('A20', 19)).toThrow(/invalid GTP coordinate/);
   });
 
   it('agrees with the board geometry', () => {
@@ -71,6 +71,16 @@ describe('sgf reader', () => {
     expect(p.setup.black).toEqual(['D16', 'Q16']);
     expect(p.setup.white).toEqual(['Q4']);
     expect(p.meta.black).toBeUndefined();
+  });
+
+  it('expands compressed setup-point ranges', () => {
+    expect(fromSgf('(;SZ[9]AB[aa:bb])').setup.black).toEqual(['A9', 'B9', 'A8', 'B8']);
+    expect(sgfToVertex('tt', 25)).toBe('U6');
+  });
+
+  it('rejects invalid move and setup coordinates instead of converting them to passes or dropping them', () => {
+    expect(() => fromSgf('(;SZ[9];B[zz])')).toThrow(/invalid move coordinate/);
+    expect(() => fromSgf('(;SZ[9]AB[zz])')).toThrow(/invalid AB setup coordinate/);
   });
 
   it('keeps the main line and reports every branch with the ply it diverges from', () => {
@@ -120,7 +130,10 @@ describe('sgf into the game tree', () => {
   it('attaches the main line and keeps branches as variations', () => {
     const tree = new GameTree(goAdapter);
     const parsed = fromSgf('(;GM[1]FF[4]SZ[19];B[dp];W[fd](;B[cd])(;B[ce]))');
-    const { leafId, variationLeaves } = applySgfToTree(tree, parsed, (_c, v) => v);
+    const { leafId, variationLeaves } = applySgfToTree(tree, parsed, (_c, v) => v, {
+      rootPosition: goPositionFromSgf(parsed),
+      sideToMove: (position) => position.toMove === 'black' ? 'B' : 'W',
+    });
     expect(tree.node(leafId).rawMove).toBe('F16');
     expect(variationLeaves).toHaveLength(2);
 
@@ -135,7 +148,37 @@ describe('sgf into the game tree', () => {
   it('stops a branch at the point it becomes illegal instead of throwing', () => {
     const tree = new GameTree(goAdapter);
     const parsed = fromSgf('(;GM[1]FF[4]SZ[19];B[dp](;W[dp];B[fp]))'); // white "replays" black's point
-    const { variationLeaves } = applySgfToTree(tree, parsed, (_c, v) => v);
+    const { variationLeaves } = applySgfToTree(tree, parsed, (_c, v) => v, {
+      rootPosition: goPositionFromSgf(parsed),
+      sideToMove: (position) => position.toMove === 'black' ? 'B' : 'W',
+    });
     expect(variationLeaves).toEqual([tree.children(tree.rootId)[0]!.id]);
+  });
+
+  it('applies setup stones, board size and side-to-move before replaying moves', () => {
+    const tree = new GameTree(goAdapter);
+    const parsed = fromSgf('(;GM[1]SZ[9]KM[6.5]HA[2]AB[dd][fd];W[ee])');
+    const { leafId } = applySgfToTree(tree, parsed, (_color, vertex) => vertex, {
+      rootPosition: goPositionFromSgf(parsed),
+      sideToMove: (position) => position.toMove === 'black' ? 'B' : 'W',
+    });
+    const position = tree.node(leafId).position;
+    expect(position.size).toBe(9);
+    expect(position.komi).toBe(6.5);
+    expect(position.cells[3][3]).toBe(1);
+    expect(position.cells[3][5]).toBe(1);
+    expect(position.cells[4][4]).toBe(-1);
+    expect(position.firstMover).toBe('white');
+    expect(position.moves).toEqual(['E5']);
+    expect(fromSgf(goAdapter.serialize(position, position.moves)).setup.black).toEqual(['D6', 'F6']);
+  });
+
+  it('rejects a main-line move whose SGF color is out of turn', () => {
+    const tree = new GameTree(goAdapter);
+    const parsed = fromSgf('(;SZ[9]AB[dd];W[ee])');
+    expect(() => applySgfToTree(tree, parsed, (_color, vertex) => vertex, {
+      rootPosition: goPositionFromSgf(parsed),
+      sideToMove: (position) => position.toMove === 'black' ? 'B' : 'W',
+    })).toThrow(/wrong player to move/);
   });
 });

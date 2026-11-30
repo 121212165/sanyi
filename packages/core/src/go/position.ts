@@ -137,13 +137,13 @@ export function chain(cells: number[][], x: number, y: number): { stones: [numbe
 
 export interface MoveOutcome {
   ok: boolean;
-  reason?: 'occupied' | 'off-board' | 'suicide' | 'superko';
+  reason?: 'occupied' | 'off-board' | 'suicide' | 'superko' | 'game-over';
   position?: GoPosition;
 }
 
 /** Applies a stone with captures, suicide and positional-superko enforcement. */
 export function tryMove(pos: GoPosition, vertex: string): MoveOutcome {
-  if (pos.result) return { ok: false, reason: 'off-board' };
+  if (pos.result || pos.passes >= 2) return { ok: false, reason: 'game-over' };
   if (vertex.toUpperCase() === 'PASS') {
     const next = clone(pos);
     next.moves.push('PASS');
@@ -187,6 +187,7 @@ export function tryMove(pos: GoPosition, vertex: string): MoveOutcome {
 }
 
 export function legalVertices(pos: GoPosition): string[] {
+  if (pos.result || pos.passes >= 2) return [];
   const out: string[] = ['PASS'];
   for (let y = 0; y < pos.size; y++) {
     for (let x = 0; x < pos.size; x++) {

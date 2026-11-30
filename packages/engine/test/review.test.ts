@@ -61,6 +61,7 @@ describe('buildReview', () => {
     const calls: string[] = [];
     await buildReview(GAME, analyzeFor(calls), { userColor: 'black' });
     expect(calls.filter((c) => c === '')).toHaveLength(1); // the empty prefix searched once
+    expect(calls).toContain(GAME.join(',')); // the final position measures the last move
     // The 15pp move triggers a "what if you had played its pick" search.
     expect(calls.some((c) => c.endsWith(',F3'))).toBe(true);
   });

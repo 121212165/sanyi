@@ -54,12 +54,19 @@ describe('move facts', () => {
     expect(analyzeMoves([], 9)).toEqual([]);
   });
 
-  it('tracks a whole group, not just the stone played', () => {
-    // Black builds a two-stone chain, white takes one of them later; the fate must list both points.
+  it('tracks the exact stone placed while reporting the joined group size', () => {
+    // Black builds a two-stone chain; each move's fate tracks its own placed point.
     const seq = ['D9', 'E5', 'C9', 'A1', 'B9', 'A2'];
     const f = analyzeMoves(seq, 9);
     const c9 = f.find((x) => x.vertex === 'C9' && x.color === 'black')!;
-    expect(c9.fate.points.sort()).toEqual(['C9', 'D9']);
+    expect(c9.fate.points.sort()).toEqual(['C9']);
     expect(c9.groupSize).toBe(2);
+  });
+
+  it('counts each captured stone once even when it belonged to a joined chain', () => {
+    const moves = ['C3', 'B3', 'D3', 'C2', 'A1', 'C4', 'A5', 'E3', 'E1', 'D2', 'A3', 'D4'];
+    const f = analyzeMoves(moves, 9);
+    const lost = f.filter((fact) => fact.color === 'black').reduce((total, fact) => total + fact.fate.stonesLost, 0);
+    expect(lost).toBe(2);
   });
 });

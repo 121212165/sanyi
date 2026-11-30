@@ -139,6 +139,14 @@ export class GameTree<P, M> {
     this.rootId = id;
   }
 
+  /** Replaces the game root before importing a record (for example, an SGF setup position). */
+  resetRoot(position: P): void {
+    const id = makeId();
+    this.nodes.clear();
+    this.nodes.set(id, { id, parent: null, children: [], move: null, rawMove: null, position, branchRank: 0 });
+    this.rootId = id;
+  }
+
   /**
    * Deep-copies the subtree under `id` and returns the new copy of `id`, so the player can push a
    * variation without disturbing the line that is already there.

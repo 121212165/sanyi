@@ -30,7 +30,7 @@ export interface MoveFacts {
 }
 
 export interface GroupFate {
-  /** Intersections the played stone's group occupied right after the move. */
+  /** Exact intersection this move placed; separate rows prevent connected chains being double-counted. */
   points: string[];
   /** All of them gone (captured) at some later point. */
   died: boolean;
@@ -81,7 +81,7 @@ function chainsAround(pos: GoPosition, x: number, y: number): { enemy: number[];
   return { enemy, friend };
 }
 
-/** Follows the points this move placed until the end of the record. */
+/** Follows the point this move placed until the end of the record. */
 export function traceGroup(positions: GoPosition[], ply: number, vertex: string): GroupFate {
   const after = positions[ply + 1];
   const size = after.size;
@@ -90,7 +90,9 @@ export function traceGroup(positions: GoPosition[], ply: number, vertex: string)
   if (!xy) return empty;
   const sign = after.cells[xy[1]][xy[0]];
   if (!sign) return empty;
-  const points = chain(after.cells, xy[0], xy[1]).stones.map(([x, y]) => xyToVertex(x, y, size));
+  // Attribute each captured stone only to the move that placed it. Counting the whole joined
+  // chain here double-counts earlier stones when a later move connects to them.
+  const points = [xyToVertex(xy[0], xy[1], size)];
   const wanted = new Set(points);
 
   let lost = 0;

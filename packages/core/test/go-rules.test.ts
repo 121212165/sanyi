@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { hash, legalVertices, startPosition, terminal, tryMove, xyToVertex, type GoPosition } from '../src/go/position.ts';
-import { scoreArea } from '../src/go/scoring.ts';
+import { groupsWithoutLiberties, positionKey, scoreArea } from '../src/go/scoring.ts';
 
 /** Rows top-to-bottom; '#'=black, 'O'=white, '.'=empty. `prior` seeds the superko history. */
 function fromDiagram(rows: string[], toMove: 'black' | 'white', prior: number[][][] = []): GoPosition {
@@ -137,6 +137,12 @@ describe('game end', () => {
   it('resets the pass counter on a real move', () => {
     expect(play(startPosition({ size: 9 }), 'PASS', 'E5').passes).toBe(0);
   });
+
+  it('rejects moves and legal-move queries after two passes', () => {
+    const p = play(startPosition({ size: 9 }), 'PASS', 'PASS');
+    expect(tryMove(p, 'E5')).toEqual({ ok: false, reason: 'game-over' });
+    expect(legalVertices(p)).toEqual([]);
+  });
 });
 
 describe('area scoring (Chinese rules)', () => {
@@ -171,5 +177,18 @@ describe('area scoring (Chinese rules)', () => {
     expect(counted.black).toBe(25);
     expect(counted.white).toBe(0);
     expect(counted.removed).toEqual(['B4']);
+  });
+
+  it('reports groups with no liberties', () => {
+    const p = fromDiagram(['#O.', 'O..', '...'], 'black');
+    expect(groupsWithoutLiberties(p)).toEqual([['A3']]);
+  });
+
+  it('includes superko history and setup in the analysis cache key', () => {
+    const p = startPosition({ size: 9 });
+    const differentHistory = { ...p, history: [...p.history, 'different'] };
+    const differentSetup = { ...p, setup: { black: ['A1'], white: [] } };
+    expect(positionKey(differentHistory)).not.toBe(positionKey(p));
+    expect(positionKey(differentSetup)).not.toBe(positionKey(p));
   });
 });

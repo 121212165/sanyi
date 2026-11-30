@@ -18,7 +18,7 @@
     "exe": {
       "url": "https://github.com/lightvector/KataGo/releases/download/v1.18.1/katago-v1.18.1-opencl-windows-x64.zip",
       "entry": "katago.exe",
-      "sha256": null
+      "sha256": "1710db1903ab921aa6837a9599c8474f8a59f057650217c5d9bc125ee393a9ff"
     }
   },
   "stockfish": {
@@ -27,7 +27,7 @@
     "exe": {
       "url": "https://github.com/official-stockfish/Stockfish/releases/download/sf_17.1/stockfish-windows-x64-bmi2.zip",
       "entry": "stockfish-17.1-win-x64-bmi2.exe",
-      "sha256": null
+      "sha256": "8034b0a0725bcf19796c3695b8794698b15bc2168edacde06ab32fec23cc709d"
     }
   }
 }

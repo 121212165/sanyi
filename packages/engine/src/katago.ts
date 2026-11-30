@@ -78,6 +78,11 @@ export interface KatagoOptions {
   quiet?: boolean;
 }
 
+interface Waiter {
+  onResponse: (response: KatagoResponse) => void;
+  reject: (error: Error) => void;
+}
+
 /**
  * Client for `katago analysis`: JSON lines over stdin/stdout, no port.
  * One request can analyse many turns; every turn produces its own line with the same id,
@@ -86,7 +91,7 @@ export interface KatagoOptions {
 export class KatagoClient {
   private readonly opts: KatagoOptions;
   private proc: ChildProcessWithoutNullStreams | null = null;
-  private waiters = new Map<string, (r: KatagoResponse) => void>();
+  private waiters = new Map<string, Waiter>();
   private ready: Promise<void> | null = null;
   readonly stderrTail: string[] = [];
 
@@ -114,11 +119,25 @@ export class KatagoClient {
     }
     const proc = spawn(this.opts.exe, args, { stdio: ['pipe', 'pipe', 'pipe'] });
     this.proc = proc;
-    proc.on('exit', (code) => {
-      if (!this.opts.quiet) this.log(`exited code=${code}`);
-      for (const [, reject] of this.waiters) reject(undefined as never);
+    let startupTimer: ReturnType<typeof setTimeout> | undefined;
+    let startupReject: ((error: Error) => void) | null = null;
+    let failureHandled = false;
+    const failed = (error: Error) => {
+      if (failureHandled) return;
+      failureHandled = true;
+      if (startupTimer) clearTimeout(startupTimer);
+      startupReject?.(error);
+      startupReject = null;
+      if (!this.opts.quiet) this.log(error.message);
+      for (const waiter of this.waiters.values()) waiter.reject(error);
       this.waiters.clear();
-      this.proc = null;
+      if (this.proc === proc) this.proc = null;
+      this.ready = null;
+    };
+    proc.once('error', (error) => failed(new Error(`failed to start KataGo: ${error.message}`)));
+    proc.once('exit', (code, signal) => {
+      if (!this.opts.quiet) this.log(`exited code=${code} signal=${signal}`);
+      failed(new Error(`KataGo exited (code ${code}, signal ${signal}); last: ${this.stderrTail.slice(-4).join(' | ')}`));
     });
     const rl = createInterface({ input: proc.stdout, crlfDelay: Infinity });
     rl.on('line', (line) => {
@@ -132,30 +151,32 @@ export class KatagoClient {
       }
       const cb = this.waiters.get(msg.id);
       // The handler owns its own lifetime: an analyzeTurns query expects many responses for one id.
-      if (cb) cb(msg);
+      if (cb) cb.onResponse(msg);
     });
     const errl = createInterface({ input: proc.stderr, crlfDelay: Infinity });
-    this.ready = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`katago did not become ready in 120s; last: ${this.stderrTail.slice(-4).join(' | ')}`)), 120_000);
+    const ready = new Promise<void>((resolve, reject) => {
+      startupReject = reject;
+      startupTimer = setTimeout(() => {
+        failed(new Error(`katago did not become ready in 120s; last: ${this.stderrTail.slice(-4).join(' | ')}`));
+        proc.kill();
+      }, 120_000);
       errl.on('line', (line) => {
         this.stderrTail.push(line);
         if (this.stderrTail.length > 200) this.stderrTail.shift();
         if (!this.opts.quiet) this.log(line);
         if (/Started, ready to begin handling requests/.test(line)) {
-          clearTimeout(timer);
+          if (startupTimer) clearTimeout(startupTimer);
+          startupReject = null;
           resolve();
         }
         if (/\bError:/.test(line) && !/warnUnusedFields/i.test(line)) {
-          clearTimeout(timer);
-          reject(new Error(line));
+          failed(new Error(line));
+          proc.kill();
         }
       });
-      proc.on('exit', (code) => {
-        clearTimeout(timer);
-        reject(new Error(`katago exited early (code ${code}); last: ${this.stderrTail.slice(-4).join(' | ')}`));
-      });
     });
-    return this.ready;
+    this.ready = ready;
+    return ready;
   }
 
   /**
@@ -163,24 +184,38 @@ export class KatagoClient {
    * Collects `expected` of them and returns them ordered by turnNumber.
    */
   async askTurns(query: KatagoQuery, expected: number): Promise<KatagoResponse[]> {
+    if (!Number.isSafeInteger(expected) || expected < 1) throw new Error('expected turn count must be a positive integer');
     await this.start();
     const proc = this.proc;
     if (!proc) throw new Error('katago not running');
     return new Promise<KatagoResponse[]>((resolve, reject) => {
       const got: KatagoResponse[] = [];
-      this.waiters.set(query.id, (r) => {
-        if (r.error) {
-          this.waiters.delete(query.id);
-          return reject(new Error(`${r.error} (field=${r.field})`));
-        }
-        if (r.isDuringSearch) return;
-        got.push(r);
-        if (got.length >= expected) {
-          this.waiters.delete(query.id);
-          resolve(got.sort((a, b) => a.turnNumber - b.turnNumber));
-        }
+      this.waiters.set(query.id, {
+        reject,
+        onResponse: (r) => {
+          if (r.error) {
+            this.waiters.delete(query.id);
+            return reject(new Error(`${r.error} (field=${r.field})`));
+          }
+          if (r.isDuringSearch) return;
+          got.push(r);
+          if (got.length >= expected) {
+            this.waiters.delete(query.id);
+            resolve(got.sort((a, b) => a.turnNumber - b.turnNumber));
+          }
+        },
       });
-      proc.stdin.write(JSON.stringify(query) + '\n');
+      try {
+        proc.stdin.write(JSON.stringify(query) + '\n', (error) => {
+          if (error) {
+            this.waiters.delete(query.id);
+            reject(error);
+          }
+        });
+      } catch (error) {
+        this.waiters.delete(query.id);
+        reject(error as Error);
+      }
     });
   }
 
@@ -190,12 +225,25 @@ export class KatagoClient {
     const proc = this.proc;
     if (!proc) throw new Error('katago not running');
     return new Promise<KatagoResponse>((resolve, reject) => {
-      this.waiters.set(query.id, (r) => {
-        if (r.error) return reject(new Error(`${r.error} (field=${r.field})`));
-        if (r.isDuringSearch) onPartial?.(r);
-        else resolve(r);
+      this.waiters.set(query.id, {
+        reject,
+        onResponse: (r) => {
+          if (r.error) return reject(new Error(`${r.error} (field=${r.field})`));
+          if (r.isDuringSearch) onPartial?.(r);
+          else resolve(r);
+        },
       });
-      proc.stdin.write(JSON.stringify(query) + '\n');
+      try {
+        proc.stdin.write(JSON.stringify(query) + '\n', (error) => {
+          if (error) {
+            this.waiters.delete(query.id);
+            reject(error);
+          }
+        });
+      } catch (error) {
+        this.waiters.delete(query.id);
+        reject(error as Error);
+      }
     }).finally(() => this.waiters.delete(query.id));
   }
 
@@ -207,25 +255,59 @@ export class KatagoClient {
     const queue: KatagoResponse[] = [];
     let done = false;
     let wake: (() => void) | null = null;
-    this.waiters.set(query.id, (r) => {
-      queue.push(r);
-      if (!r.isDuringSearch) done = true;
-      wake?.();
-    });
-    proc.stdin.write(JSON.stringify(query) + '\n');
-    while (!done || queue.length) {
-      while (queue.length) yield queue.shift()!;
-      if (!done) await new Promise<void>((res) => (wake = res));
+    let failure: Error | null = null;
+    try {
+      this.waiters.set(query.id, {
+        reject: (error) => {
+          failure = error;
+          wake?.();
+        },
+        onResponse: (r) => {
+          if (r.error) {
+            failure = new Error(`${r.error} (field=${r.field})`);
+            wake?.();
+            return;
+          }
+          queue.push(r);
+          if (!r.isDuringSearch) done = true;
+          wake?.();
+        },
+      });
+      try {
+        proc.stdin.write(JSON.stringify(query) + '\n', (error) => {
+          if (error) {
+            failure = error;
+            wake?.();
+          }
+        });
+      } catch (error) {
+        throw error;
+      }
+      while (!done || queue.length) {
+        while (queue.length) yield queue.shift()!;
+        if (failure) throw failure;
+        if (!done) await new Promise<void>((res) => (wake = res));
+      }
+    } finally {
+      this.waiters.delete(query.id);
     }
-    this.waiters.delete(query.id);
   }
 
   async shutdown(): Promise<void> {
     const proc = this.proc;
     if (!proc) return;
-    proc.stdin.end();
-    proc.kill();
-    this.proc = null;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => proc.kill(), 5_000);
+      proc.once('close', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      proc.stdin.end();
+      if (proc.exitCode !== null) {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
   }
 
   private log(line: string): void {

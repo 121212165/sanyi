@@ -10,6 +10,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { randomBytes } from 'node:crypto';
+import { availableParallelism } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, type WebSocket } from 'ws';
@@ -40,6 +41,7 @@ const TOKEN = readFileSync(tokenPath, 'utf8').trim();
 
 const ENGINES_ROOT = join(ROOT, '.local/engines');
 const VERSION = '1.18.1';
+const PRIMARY_ENGINE_DIR = join(ENGINES_ROOT, 'katago', VERSION);
 /**
  * Pick the fastest backend that is actually installed and measured here. On this machine the Intel
  * Arc iGPU via OpenCL is ~5x the Eigen CPU path, so hard-coding "katago" would quietly leave
@@ -62,9 +64,23 @@ function pickFlavor(): { flavor: string; dir: string; vps: number | null } {
 const chosen = pickFlavor();
 const engineDir = chosen.dir;
 const exe = join(engineDir, 'katago.exe');
-const model = existsSync(engineDir) ? readdirSync(engineDir).find((f) => f.endsWith('.bin.gz')) ?? readdirSync(join(ENGINES_ROOT, 'katago', VERSION)).find((f) => f.endsWith('.bin.gz')) : undefined;
-const modelDir = readdirSync(engineDir).some((f) => f.endsWith('.bin.gz')) ? engineDir : join(ENGINES_ROOT, 'katago', VERSION);
+const engineFiles = (dir: string): string[] => existsSync(dir) ? readdirSync(dir) : [];
+const localModel = engineFiles(engineDir).find((f) => f.endsWith('.bin.gz'));
+const model = localModel ?? engineFiles(PRIMARY_ENGINE_DIR).find((f) => f.endsWith('.bin.gz'));
+const modelDir = localModel ? engineDir : PRIMARY_ENGINE_DIR;
+const exampleConfig = join(engineDir, 'analysis_example.cfg');
 const config = join(engineDir, `analysis-local-${chosen.flavor}.cfg`);
+if (model && !existsSync(config) && existsSync(exampleConfig)) {
+  const lines = readFileSync(exampleConfig, 'utf8').split('\n');
+  const set = (key: string, value: string | number) => {
+    const index = lines.findIndex((line) => new RegExp(`^\\s*${key}\\s*=`).test(line));
+    if (index >= 0) lines[index] = `${key} = ${value}`;
+  };
+  set('numAnalysisThreads', 1);
+  set('numSearchThreadsPerAnalysisThread', Math.max(1, Math.min(8, availableParallelism() - 2)));
+  writeFileSync(config, lines.join('\n'));
+}
+const hasEngine = Boolean(model && existsSync(exe) && existsSync(config));
 const throughputPath = join(ROOT, 'fixtures', 'katago', `throughput-${chosen.flavor}.json`);
 const throughput = existsSync(throughputPath) ? JSON.parse(readFileSync(throughputPath, 'utf8')) : null;
 
@@ -78,7 +94,7 @@ interface EngineInfo {
 }
 
 function strengthOf(): StrengthLabel {
-  if (!model || !existsSync(exe)) {
+  if (!model || !existsSync(exe) || !existsSync(config)) {
     return { band: 'none', measured: false, note: '未安装本地引擎：node tools/fetch-engines.mjs katago' };
   }
   const vps = throughput?.budgets?.visitsPerSecSingle as number | undefined;
@@ -96,7 +112,7 @@ function strengthOf(): StrengthLabel {
 const info: EngineInfo = {
   id: 'katago-native',
   game: 'go',
-  tier: model && existsSync(exe) ? 'native' : 'rules-only',
+  tier: hasEngine ? 'native' : 'rules-only',
   strength: strengthOf(),
   version: 'v1.18.1',
   caps: { multipv: true, analysisMode: true, ownership: true, infinite: true, restrictMoves: true, streaming: true, preemption: false },
@@ -104,7 +120,7 @@ const info: EngineInfo = {
 
 let client: KatagoClient | null = null;
 function engine(): KatagoClient {
-  if (!model) throw new Error('KataGo not installed — run: node tools/fetch-engines.mjs katago');
+  if (!hasEngine || !model) throw new Error('KataGo is not ready — install the engine and its analysis config first');
   if (!client) {
     client = new KatagoClient({ exe, config, model: join(modelDir, model), quiet: true });
   }
@@ -115,9 +131,12 @@ function engine(): KatagoClient {
 type Job = () => Promise<void>;
 const queue: Job[] = [];
 let busy = false;
-function enqueue(job: Job): void {
+const MAX_QUEUE = 32;
+function enqueue(job: Job): boolean {
+  if (queue.length >= MAX_QUEUE) return false;
   queue.push(job);
   if (!busy) void pump();
+  return true;
 }
 async function pump(): Promise<void> {
   busy = true;
@@ -132,7 +151,7 @@ async function pump(): Promise<void> {
   busy = false;
 }
 
-const games = new Map<string, { clock: ClockState; tc: TimeControl }>();
+const games = new Map<string, { clock: ClockState; tc: TimeControl; moves: string[]; recordedMoves: number }>();
 const recorder = new Recorder(join(ROOT, '.local/records'));
 
 /** Last final packet per position, so a recorded move can be scored against what the engine believed right before it. */
@@ -278,11 +297,53 @@ type Msg = {
   reason?: string;
 };
 
+const MAX_REVIEW_MOVES = 500;
+const MAX_RECORD_MOVES = 2_000;
+const MAX_VISITS = 10_000;
+const MAX_REVIEW_VISITS = 1_000;
+
+function validMoves(moves: unknown, max: number): moves is string[] {
+  return Array.isArray(moves) && moves.length <= max && moves.every((move) => typeof move === 'string' && move.length <= 8);
+}
+
+function validBudget(value: unknown): value is Budget {
+  if (!value || typeof value !== 'object') return false;
+  const budget = value as Record<string, unknown>;
+  if (budget.kind === 'infinite') return true;
+  return ['visits', 'nodes', 'ms'].includes(String(budget.kind)) && Number.isSafeInteger(budget.n) && Number(budget.n) > 0 && Number(budget.n) <= MAX_VISITS;
+}
+
+function boundedVisits(value: unknown, fallback: number, max = MAX_VISITS): number | null {
+  if (value === undefined) return fallback;
+  return Number.isSafeInteger(value) && Number(value) > 0 && Number(value) <= max ? Number(value) : null;
+}
+
+function validTimeControl(value: unknown): value is TimeControl {
+  if (!value || typeof value !== 'object') return false;
+  const tc = value as Record<string, unknown>;
+  const finite = (n: unknown) => typeof n === 'number' && Number.isFinite(n);
+  if (tc.kind === 'untimed') return true;
+  if (tc.kind === 'blitz') {
+    return finite(tc.baseMs) && Number(tc.baseMs) > 0 && Number(tc.baseMs) <= 86_400_000
+      && finite(tc.incMs) && Number(tc.incMs) >= 0 && Number(tc.incMs) <= 3_600_000
+      && finite(tc.delayMs) && Number(tc.delayMs) >= 0 && Number(tc.delayMs) <= 3_600_000;
+  }
+  if (tc.kind === 'byoyomi') {
+    return finite(tc.mainMs) && Number(tc.mainMs) >= 0 && Number(tc.mainMs) <= 86_400_000
+      && Number.isSafeInteger(tc.periods) && Number(tc.periods) >= 1 && Number(tc.periods) <= 100
+      && finite(tc.periodMs) && Number(tc.periodMs) > 0 && Number(tc.periodMs) <= 3_600_000;
+  }
+  return false;
+}
+
 function serve(socket: WebSocket): void {
   socket.on('message', (raw) => {
+    const receivedAt = Date.now();
     let msg: Msg;
     try {
-      msg = JSON.parse(String(raw)) as Msg;
+      const parsed: unknown = JSON.parse(String(raw));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('message must be an object');
+      msg = parsed as Msg;
     } catch {
       socket.send(JSON.stringify({ error: 'bad json' }));
       return;
@@ -295,7 +356,10 @@ function serve(socket: WebSocket): void {
       case 'capabilities':
         return send({ engines: [info], throughput, clockAuthority: 'bridge', reqId: msg.reqId });
       case 'best':
-        return void enqueue(async () => {
+        if (!validMoves(msg.moves ?? [], MAX_RECORD_MOVES) || !validBudget(msg.budget ?? { kind: 'visits', n: 200 })) {
+          return send({ reqId: msg.reqId, error: 'invalid moves or analysis budget' });
+        }
+        if (!enqueue(async () => {
           try {
             await analyse(msg.moves ?? [], msg.budget ?? { kind: 'visits', n: 200 }, (packet, final) => {
               if (final) send({ reqId: msg.reqId, best: packet.candidates[0]?.move ?? 'PASS', packet });
@@ -304,9 +368,13 @@ function serve(socket: WebSocket): void {
           } catch (e) {
             send({ reqId: msg.reqId, error: (e as Error).message });
           }
-        });
+        })) return send({ reqId: msg.reqId, error: 'engine queue full' });
+        return;
       case 'analyze':
-        return void enqueue(async () => {
+        if (!validMoves(msg.moves ?? [], MAX_RECORD_MOVES) || !validBudget(msg.budget ?? { kind: 'visits', n: 200 })) {
+          return send({ reqId: msg.reqId, error: 'invalid moves or analysis budget' });
+        }
+        if (!enqueue(async () => {
           try {
             await analyse(msg.moves ?? [], msg.budget ?? { kind: 'visits', n: 200 }, (packet, final) =>
               send({ reqId: msg.reqId, packet, final }),
@@ -314,32 +382,60 @@ function serve(socket: WebSocket): void {
           } catch (e) {
             send({ reqId: msg.reqId, error: (e as Error).message });
           }
-        });
+        })) return send({ reqId: msg.reqId, error: 'engine queue full' });
+        return;
       case 'review':
-        return void enqueue(async () => {
+        {
+          const visits = boundedVisits(msg.visits, 120, MAX_REVIEW_VISITS);
+          if (!validMoves(msg.moves ?? [], MAX_REVIEW_MOVES) || visits === null) {
+            return send({ reqId: msg.reqId, error: `review accepts at most ${MAX_REVIEW_MOVES} moves and ${MAX_REVIEW_VISITS} visits` });
+          }
+          if (!enqueue(async () => {
           try {
-            const packets = await reviewGame(msg.moves ?? [], msg.visits ?? 120);
+            const packets = await reviewGame(msg.moves ?? [], visits);
             send({ reqId: msg.reqId, packets });
           } catch (e) {
             send({ reqId: msg.reqId, error: (e as Error).message });
           }
-        });
+          })) return send({ reqId: msg.reqId, error: 'engine queue full' });
+          return;
+        }
       case 'clockStart': {
         const id = msg.gameId ?? 'g';
         const tc = msg.tc ?? { kind: 'untimed' as const };
+        if (typeof id !== 'string' || id.length > 128 || !validTimeControl(tc) || (msg.toMove !== undefined && msg.toMove !== 'black' && msg.toMove !== 'white')) {
+          return send({ reqId: msg.reqId, error: 'invalid clock configuration' });
+        }
+        if (games.size >= 128 && !games.has(id)) return send({ reqId: msg.reqId, error: 'too many active clocks' });
         const clock = initialClock(tc, msg.toMove ?? 'black', Date.now());
-        games.set(id, { clock, tc });
+        games.set(id, { clock, tc, moves: [], recordedMoves: 0 });
         return send({ reqId: msg.reqId, clock });
       }
       case 'clockMove': {
         const g = games.get(msg.gameId ?? '');
         if (!g) return send({ reqId: msg.reqId, error: 'unknown game' });
-        g.clock = playedMove(g.clock, g.tc, Date.now());
+        if (g.moves.length !== g.recordedMoves) return send({ reqId: msg.reqId, error: 'the previous clocked move has not been recorded yet' });
+        const moves = msg.moves;
+        if (!validMoves(moves, MAX_RECORD_MOVES) || moves.length !== g.moves.length + 1 || !g.moves.every((move, i) => moves[i] === move)) {
+          return send({ reqId: msg.reqId, error: 'clock move must append exactly one move to the current record' });
+        }
+        const prior = positionFromMoves(g.moves);
+        const legal = tryMove(prior, moves[moves.length - 1]!);
+        if (!legal.ok || !legal.position || legal.position.toMove !== (g.clock.toMove === 'black' ? 'white' : 'black')) {
+          return send({ reqId: msg.reqId, error: 'illegal move or clock turn mismatch' });
+        }
+        g.clock = playedMove(g.clock, g.tc, receivedAt);
+        if (!g.clock.finished) g.moves = moves;
         return send({ reqId: msg.reqId, clock: g.clock });
       }
       case 'clockState':
         return send({ reqId: msg.reqId, clock: games.get(msg.gameId ?? '')?.clock ?? null });
       case 'recordStart': {
+        if ((msg.gameId !== undefined && (typeof msg.gameId !== 'string' || msg.gameId.length > 128))
+          || (msg.mode !== undefined && (typeof msg.mode !== 'string' || msg.mode.length > 40))
+          || !validTimeControl(msg.tc) || (msg.userColor !== 'black' && msg.userColor !== 'white')) {
+          return send({ reqId: msg.reqId, error: 'invalid game configuration' });
+        }
         const id = recorder.start({
           t: 'start',
           at: new Date().toISOString(),
@@ -356,10 +452,24 @@ function serve(socket: WebSocket): void {
         const played = moves[moves.length - 1];
         const gameId = msg.gameId ?? '';
         if (!played || !recorder.isOpen(gameId)) return send({ reqId: msg.reqId, error: 'no open game' });
+        if (!validMoves(moves, MAX_RECORD_MOVES) || (msg.by !== 'user' && msg.by !== 'engine')
+          || (msg.forceEval !== undefined && typeof msg.forceEval !== 'boolean') || typeof gameId !== 'string' || gameId.length > 128) {
+          return send({ reqId: msg.reqId, error: 'invalid move record' });
+        }
         let mover: 'black' | 'white' = 'black';
         let baseline: Baseline | undefined;
         try {
+          // Validate the complete record, including the client-supplied last move, before persisting it.
+          positionFromMoves(moves);
           const prevPos = positionFromMoves(moves.slice(0, -1));
+          const last = tryMove(prevPos, played);
+          if (!last.ok || !last.position) throw new Error(`illegal final move ${played}: ${last.reason}`);
+          const timedGame = games.get(gameId);
+          if (timedGame && timedGame.tc.kind !== 'untimed'
+            && (moves.length !== timedGame.moves.length || moves.length !== timedGame.recordedMoves + 1
+              || timedGame.moves.some((move, i) => move !== moves[i]))) {
+            throw new Error('recorded moves do not match the authoritative clock');
+          }
           mover = prevPos.toMove;
           baseline = baselineFor(prevPos, played);
         } catch (e) {
@@ -376,6 +486,8 @@ function serve(socket: WebSocket): void {
           clock: games.get(gameId)?.clock ?? null,
           baseline,
         });
+        const timedGame = games.get(gameId);
+        if (timedGame && timedGame.tc.kind !== 'untimed') timedGame.recordedMoves = moves.length;
         // A move the engine never searched has no honest number yet — go get one at low priority.
         const soft = baseline?.note === 'no-baseline' || baseline?.playedWinrate == null || (baseline.playedVisits ?? 0) < 20;
         if (msg.by === 'user' && msg.forceEval && soft) {
@@ -412,6 +524,7 @@ function serve(socket: WebSocket): void {
       case 'recordEnd': {
         const gameId = msg.gameId ?? '';
         recorder.end(gameId, msg.result ?? '?', msg.reason ?? '?');
+        games.delete(gameId);
         return send({ reqId: msg.reqId, recorded: true, games: recorder.list() });
       }
       default:
@@ -429,10 +542,17 @@ const http: Server = createServer((req: IncomingMessage, res) => {
   res.writeHead(404).end();
 });
 
-const wss = new WebSocketServer({ noServer: true });
+const MAX_MESSAGE_BYTES = 256 * 1024;
+const MAX_CONNECTIONS = 8;
+const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES });
 // A browser client proves itself by Origin (it cannot forge one); scripts use the token file.
 const ALLOWED_ORIGINS = (process.env.BRIDGE_ORIGINS ?? 'http://localhost:3100,http://127.0.0.1:3100').split(',');
 http.on('upgrade', (req, sock, head) => {
+  if (wss.clients.size >= MAX_CONNECTIONS) {
+    sock.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');
+    sock.destroy();
+    return;
+  }
   const url = new URL(req.url ?? '/', `http://${HOST}`);
   const origin = req.headers.origin;
   const ok = url.searchParams.get('token') === TOKEN || (origin && ALLOWED_ORIGINS.includes(origin));
@@ -450,10 +570,21 @@ http.listen(PORT, HOST, () => {
   if (!throughput) console.log('[bridge] no measured throughput yet — run: npm run bench:katago');
 });
 
+let shuttingDown = false;
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.on(sig, () => {
-    void client?.shutdown();
+    if (shuttingDown) return;
+    shuttingDown = true;
     http.close();
-    process.exit(0);
+    wss.close();
+    if (!client) process.exit(0);
+    void client.shutdown().then(
+      () => process.exit(0),
+      (error) => {
+        console.error('[bridge] graceful shutdown failed:', (error as Error).message);
+        process.exit(1);
+      },
+    );
+    setTimeout(() => process.exit(1), 10_000).unref();
   });
 }

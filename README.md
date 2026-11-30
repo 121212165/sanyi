@@ -47,7 +47,7 @@ npx tsx tools/smoke-bridge.ts              # 端到端自检：后端选择、�
 npx tsx tools/review.ts                    # 命令行复盘最近一盘（同一套解读器）
 ```
 
-`fetch-engines.mjs` 只把引擎下到 `.local/`（已 gitignore，不入库）。改引擎版本请同步更新 `engines.lock.json` 里的 `sha256`——脚本会打印未钉住（UNPINNED）的哈希。
+`fetch-engines.mjs` 只把引擎下到 `.local/`（已 gitignore，不入库）。改引擎版本请同步更新 `engines.lock.json` 里的 `sha256`；缺少有效 SHA-256 pin 时脚本会拒绝安装。
 
 > OpenCL 后端首次运行需要自动调参（`katago benchmark`，本机约 25 分钟），调参文件落在
 > `.local/engines/katago_opencl/1.18.1/KataGoData/opencltuning/`。没跑过就没有这个文件，

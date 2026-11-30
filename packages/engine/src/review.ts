@@ -119,10 +119,11 @@ export async function buildReview(moves: string[], analyze: AnalyzeFn, opts: Rev
   const gaps: string[] = [];
   const log = opts.log ?? (() => {});
 
-  // One search per position, keyed by ply.
+  // Search the position before each requested move and the following position too. The final
+  // position is required to measure the last move rather than silently leaving it unmeasured.
   const packets: (AnalysisPacket | null)[] = [];
-  for (let ply = 0; ply < moves.length; ply++) {
-    const wanted = !opts.onlyPlies || opts.onlyPlies.has(ply);
+  for (let ply = 0; ply <= moves.length; ply++) {
+    const wanted = !opts.onlyPlies || [...opts.onlyPlies].some((movePly) => movePly === ply || movePly + 1 === ply);
     if (!wanted) {
       packets.push(null);
       continue;
@@ -133,7 +134,7 @@ export async function buildReview(moves: string[], analyze: AnalyzeFn, opts: Rev
       packets.push(null);
       gaps.push(`第 ${ply + 1} 手搜索失败：${(e as Error).message}`);
     }
-    log(`ply ${ply + 1}/${moves.length} ${moves[ply]}`);
+    log(ply < moves.length ? `ply ${ply + 1}/${moves.length} ${moves[ply]}` : `final position ${ply}/${moves.length}`);
   }
 
   /** Black-side value of the position at `ply`, from the engine's top candidate. */
